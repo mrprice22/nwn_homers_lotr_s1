@@ -26,7 +26,76 @@ if [[ -f $LOCAL_ENV_FILE ]]; then
   . "$LOCAL_ENV_FILE"
 fi
 
+# --- volume preflight -------------------------------------------------------
+# MUST run before the mkdir -p below, and before podman is allowed anywhere
+# near "$NWN_RUN_DIR/settings.tml".
+#
+# Both of those are load-bearing. The mkdir would CREATE the run dir on the HDD
+# if its SSD bind mount were missing, and podman materialises a missing
+# settings.tml bind SOURCE as a DIRECTORY -- after which the max-character-level
+# / max-attack-bonus / sticky-modes patching silently never applies. Either way
+# the season comes up against no servervault and no campaign databases.
+#
+# Enforcement is scoped to paths /etc/fstab declares as mountpoints, so the
+# season 1 archive (deliberately left on the HDD) is unaffected. See
+# bin/season-volumes.sh.
+# shellcheck source=bin/season-volumes.sh
+. "$PROJECT_ROOT/bin/season-volumes.sh"
+# Hoisted from its old position next to shared_args: the preflight needs it here
+# and the assignment is idempotent.
+NWN_SHARED_DIR="${NWN_SHARED_DIR:-$HOME/.local/share/nwn-shared}"
+_vol_fail=0
+season_require_volume "$NWN_RUN_DIR"    "NWN_RUN_DIR"    || _vol_fail=1
+season_require_volume "$NWN_HOME_DIR"   "NWN_HOME_DIR"   || _vol_fail=1
+season_require_volume "$NWN_SHARED_DIR" "NWN_SHARED_DIR" || _vol_fail=1
+if (( _vol_fail )); then
+  # EX_CONFIG(78). nwn-season-server@.service sets RestartPreventExitStatus=78,
+  # so this fails ONCE and stays down loudly rather than looping every 15s.
+  exit 78
+fi
+unset _vol_fail
+
 mkdir -p "$NWN_RUN_DIR"
+
+# `anvil/` must be a REAL directory in the run dir before the container starts.
+# The Anvil image's entrypoint loops over `anvil database hak modules nwsync
+# override portraits saves servervault tlk development` and symlinks anything
+# missing from /nwn/run to the container-absolute /nwn/home/<entry>. Those links
+# dangle on the host by design for the other entries — but for `anvil` it breaks
+# the host side of the plugin control-file channel: bin/reboot-on-empty can't
+# write PluginData/, and nwn-season-empty-restart@<instance>.path watches a path
+# that can never exist, so an empty-restart would shut the season down and never
+# bring it back. Season 2 shipped that way because the cutover bootstrap didn't
+# create it. Creating it here means every season gets it, every start.
+mkdir -p "$NWN_RUN_DIR/anvil/PluginData" "$NWN_RUN_DIR/anvil/Plugins"
+
+# Clear a stale reboot-on-empty arm flag.
+#
+# The flag is a ONE-SHOT scoped to a single server session: ServerRestartManager
+# deletes it itself the moment it fires, explicitly so the server "can't boot
+# loop". But it only does that on ITS OWN path -- the server sitting empty. Any
+# other restart route (a forced restart, `systemctl restart`, the 03:00 daily
+# reboot, a container recreate) leaves the file behind, still armed.
+#
+# The consequence is a booby trap: the admin arms it, reboots by hand instead,
+# and the flag survives. Days later prod happens to empty out for 45s and
+# reboots itself with no one having asked. This actually happened -- the flag
+# sat armed through an entire afternoon of restarts.
+#
+# Clearing at start is the right semantics, not just a workaround: the flag
+# means "restart to pick up a change, without kicking anyone". A restart just
+# happened, so that intent is already satisfied.
+#
+# Say so loudly rather than deleting silently, because the nwsync variants carry
+# a pending action (rebuild / publish a manifest) that is being dropped with it.
+_ROE_DIR="$NWN_RUN_DIR/anvil/PluginData"
+for _f in reboot-on-empty reboot-on-empty-nwsync reboot-on-empty-nwsync-copy; do
+  if [[ -e $_ROE_DIR/$_f ]]; then
+    echo "[serve] clearing stale $_f (armed before this restart; re-arm with bin/reboot-on-empty if still wanted)" >&2
+    rm -f "$_ROE_DIR/$_f"
+  fi
+done
+unset _ROE_DIR _f
 
 # Bring up the nwsync nginx container first so it's already listening when
 # the first client connects. Idempotent: a no-op if already running.
@@ -96,6 +165,10 @@ echo
     --log-dir "$NWN_RUN_DIR" \
     --poll-interval 5 \
     --auto-publish \
+    --db-dir "$NWN_HOME_DIR/database" \
+    --vault-dir "$NWN_HOME_DIR/servervault" \
+    --roadmap-credits "$PROJECT_ROOT/roadmap-credits.json" \
+    --player-aliases "$PROJECT_ROOT/roadmap-merit-aliases.json" \
     --backup-cmd "$PROJECT_ROOT/bin/backup-homers-lotr"
 ) &
 _SERVE_PID=$!
@@ -107,9 +180,23 @@ echo "[serve] activity monitor started (PID $_SERVE_PID)"
 # so the server reads our values but cannot overwrite them.
 _settings="$NWN_RUN_DIR/settings.tml"
 if [[ -f "$_settings" ]]; then
-  python3 - "$_settings" <<'PYEOF'
+  python3 - "$_settings" "${NWN_MAXLEVEL:-40}" "${NWN_MAX_ATTACK_BONUS:-40}" <<'PYEOF'
 import re, sys
 txt = open(sys.argv[1]).read()
+
+# Engine level cap. nwserver would rewrite this from its own -maxlevel arg, but
+# the file is mounted read-only, so whatever is written here is what the server
+# reads. It must match NWN_MAXLEVEL (passed as -maxlevel by the container
+# entrypoint) or a character above the lower of the two is refused at login with
+# "character level disallowed by server restrictions" -- locked out of the very
+# server that levelled it. See server.env NWN_MAXLEVEL / NWNX_MAXLEVEL_MAX.
+maxlevel = sys.argv[2]
+txt = re.sub(r'(max-character-level\s*=\s*)\d+', r'\g<1>' + maxlevel, txt, count=1)
+# ...and the schema's own constraint on that key, which ships as max = 40 and
+# would otherwise clamp the value straight back down.
+txt = re.sub(
+    r'(\["~~schema"\.binds\."ruleset\.max-character-level"\.constraints\]\s*\n\s*max\s*=\s*)\d+',
+    r'\g<1>' + maxlevel, txt, count=1)
 txt = re.sub(r'(always-roll-max-hitpoints-on-levelup\s*=\s*)false', r'\g<1>true', txt, count=1)
 txt = re.sub(r'(\t\tsticky-modes\s*=\s*)false', r'\g<1>true', txt, count=1)
 
@@ -123,9 +210,24 @@ if re.search(r'(?m)^[ \t]*max-ability-bonus[ \t]*=', txt):
     txt = re.sub(r'(max-ability-bonus\s*=\s*)\d+', r'\g<1>24', txt, count=1)
 else:                                                     # key missing: insert it
     txt = re.sub(r'(?m)^(\t\[ruleset\.combat\]\n)', r'\g<1>\t\tmax-ability-bonus = 24\n', txt, count=1)
+
+# Force the attack-bonus ceiling under [ruleset.combat] (engine default 20).
+# The engine clamps the SUM of item attack bonus and effect attack bonus to this
+# value, so a +15 weapon left only +5 of headroom for Bard Song / Legendary
+# Prowess / War Cry and everything past +20 was silently eaten (roadmap:
+# attack-bonus-cap-20). Nothing in ruleset.2da exposes it -- this key and the
+# NWScript SetAttackBonusLimit() are the only levers. Same replace-or-insert
+# shape as max-ability-bonus above, and the same \g<1> discipline: a bare r'\140'
+# would be read as the octal escape for '`'.
+atkbonus = sys.argv[3]
+if re.search(r'(?m)^[ \t]*max-attack-bonus[ \t]*=', txt):
+    txt = re.sub(r'(max-attack-bonus\s*=\s*)\d+', r'\g<1>' + atkbonus, txt, count=1)
+else:                                                     # key missing: insert it
+    txt = re.sub(r'(?m)^(\t\[ruleset\.combat\]\n)',
+                 r'\g<1>\t\tmax-attack-bonus = ' + atkbonus + '\n', txt, count=1)
 open(sys.argv[1], 'w').write(txt)
 PYEOF
-  echo "[serve] patched settings.tml: sticky-modes=true, always-roll-max-hitpoints-on-levelup=true, max-ability-bonus=24"
+  echo "[serve] patched settings.tml: sticky-modes=true, always-roll-max-hitpoints-on-levelup=true, max-ability-bonus=24, max-attack-bonus=${NWN_MAX_ATTACK_BONUS:-40}, max-character-level=${NWN_MAXLEVEL:-40}"
 fi
 
 # Cross-season shared campaign DBs (meritdb, admindb) live outside every
@@ -141,9 +243,33 @@ if [[ -d $NWN_SHARED_DIR ]]; then
   shared_args=(-v "$NWN_SHARED_DIR:$NWN_SHARED_DIR:rw,z")
 fi
 
+# --- resource priority ------------------------------------------------------
+# ROOTLESS PODMAN ESCAPES THE UNIT'S CGROUP BY DEFAULT. With --cgroups=enabled
+# (the default) the container is placed in its OWN transient scope --
+#   user@1000.service/user.slice/libpod-<id>.scope/container
+# -- which is a SIBLING of nwn-season-server@<inst>.service, not a child. The
+# unit's own cgroup ends up empty, so every CPUWeight / IOWeight / MemoryLow set
+# on the unit governs nothing at all. (This is why the old CPUWeight=40 drop-in
+# never actually throttled the game server, and equally why raising it would
+# have done nothing on its own.)
+#
+# --cgroups=split puts the container in a SUB-cgroup of the unit's cgroup, so
+# the per-instance priority drop-in finally applies to nwserver itself. See
+# CLAUDE.md "Resource priority". Verify after a restart with:
+#   systemd-cgls --user-unit nwn-season-server@<instance>.service
+# which must list the container -- an empty listing means this is not working.
+#
+# Only meaningful under a systemd unit (split needs a cgroup podman may divide);
+# a hand-run `bin/serve` keeps the normal behaviour.
+cgroup_args=()
+if [[ -n ${INVOCATION_ID:-} ]]; then
+  cgroup_args=(--cgroups=split)
+fi
+
 podman run --rm --name "$NWN_CONTAINER_NAME" \
   --userns=keep-id --user "$(id -u):$(id -g)" \
   --network=host \
+  "${cgroup_args[@]}" \
   "${hairpin_args[@]}" \
   "${env_args[@]}" \
   -v "$NWN_RUN_DIR:/nwn/run:rw,Z" \

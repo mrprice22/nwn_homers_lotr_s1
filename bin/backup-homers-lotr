@@ -10,9 +10,12 @@
 #                                     of each is whichever dir nwserver wrote it
 #                                     to — we capture both, mirrored)
 #   NWN_RUN_DIR/activity-sessions.json(+.bak)  player-hours history
+#   PROJECT_ROOT/roadmap-merit-aliases.json    roadmap name -> CD key (dev only)
 #
 # Deliberately NOT captured (regenerable): hak/, tlk/, nwsync/, compiled .mod
-# files (rebuild from the git module source), wiki docs/, .nasher/ cache.
+# files (rebuild from the git module source), wiki docs/, .nasher/ cache, and
+# roadmap-credits.json (gen-roadmap.py rebuilds it from roadmap.yaml, both of
+# which are in git).
 #
 # Runs are gated by a calendar-date sentinel (at most once per day) so it can
 # be invoked freely from both a systemd service and the `nwn-manager serve`
@@ -37,7 +40,17 @@ LOCAL_ENV_FILE="$PROJECT_ROOT/server.env.local"
 # homers-lotr-*.tar.gz in BACKUP_DEST, so two seasons sharing one folder would
 # prune each other's monthly keepers. SEASON_NUM comes from server.env's season
 # block; unset (a repo with no season block) keeps the pre-season flat layout.
-: "${BACKUP_DEST:=$HOME/OneDrive/Games/NWNHomersLOTR/backups${SEASON_NUM:+/s$SEASON_NUM}}"
+#
+# ROLE is part of the folder name because SEASON_NUM alone is NOT unique: the
+# dev realm carries the number of the season it is developing, so dev and live
+# both report SEASON_NUM=2 and were writing into one backups/s2 -- two realms'
+# archives interleaved by timestamp, with the monthly-keeper prune free to
+# discard a live keeper because a dev backup happened to be first that month.
+# Only dev is suffixed, so the live season's folder name is unchanged and its
+# existing history stays where it is.
+_bk_dir="s$SEASON_NUM"
+[[ ${SEASON_ROLE:-} == dev ]] && _bk_dir="$_bk_dir-dev"
+: "${BACKUP_DEST:=$HOME/OneDrive/Games/NWNHomersLOTR/backups${SEASON_NUM:+/$_bk_dir}}"
 : "${BACKUP_SENTINEL:=$NWN_RUN_DIR/.backup-last-run}"
 : "${BACKUP_LOG:=$NWN_RUN_DIR/backup.log}"
 : "${BACKUP_KEEP_DAYS:=30}"                 # keep every backup this recent
@@ -48,6 +61,9 @@ LOCAL_ENV_FILE="$PROJECT_ROOT/server.env.local"
 : "${ONEDRIVE_SYNC_ARGS:=--sync --threads 1}"
 : "${ONEDRIVE_BIN:=}"
 : "${BACKUP_ONEDRIVE_SYNC:=1}"              # 0 to skip the upload step
+# Shared with repack_onedrive_upload in nwn_manager/bin/repack-project.sh — both
+# take this lock so only one `onedrive --sync` ever touches the item DB.
+: "${ONEDRIVE_SYNC_LOCK:=$HOME/.cache/onedrive-sync.lock}"
 
 FORCE=0; DRY_RUN=0
 for a in "$@"; do
@@ -96,6 +112,23 @@ copy_configs() {  # $1 = source base dir, $2 = stage subdir
 SHARED_DB_DIR="$HOME/.local/share/nwn-shared"
 SHARED_DBS=(meritdb admindb)
 
+# The roadmap editor's account database (bin/roadmap_auth.py): web logins,
+# roles, and the append-only audit log. Account-wide, so exactly
+# one instance captures it — the DEV realm; see the capture block below for why
+# that differs from the live-owned SHARED_DBS.
+# It matters because the audit log exists nowhere else — accounts themselves are
+# cheap to recreate with bin/roadmap-users.py, but "who changed what, when" is
+# not reconstructible once it is gone.
+# NOT backed up alongside it: ~/.config/roadmap-editor/tunnel.env. That is a
+# live bearer credential for the public hostname, and it is regenerated in
+# seconds from the Cloudflare dashboard (Refresh token), so copying it into an
+# off-machine archive would add real risk to buy nothing.
+ROADMAP_AUTH_DB="${ROADMAP_AUTH_DB:-$HOME/.local/share/roadmap-editor/auth.sqlite3}"
+
+# Roadmap player name -> CD key (see the capture block below for why it is here
+# and not in git). Defined beside the auth DB so --dry-run can report it.
+ROADMAP_ALIASES="${ROADMAP_ALIASES:-$PROJECT_ROOT/roadmap-merit-aliases.json}"
+
 if [[ $DRY_RUN -eq 1 ]]; then
   log "DRY RUN — would back up:"
   log "  season:     num='${SEASON_NUM:-unset}' role='${SEASON_ROLE:-unset}'"
@@ -104,6 +137,16 @@ if [[ $DRY_RUN -eq 1 ]]; then
     log "  shared DBs: ${SHARED_DBS[*]} from $SHARED_DB_DIR (this instance is SEASON_ROLE=live)"
   else
     log "  shared DBs: skipped (SEASON_ROLE='${SEASON_ROLE:-unset}' is not 'live')"
+  fi
+  if [[ ${SEASON_ROLE:-} == dev && -f $ROADMAP_AUTH_DB ]]; then
+    log "  editor auth: $ROADMAP_AUTH_DB (accounts + audit log)"
+  else
+    log "  editor auth: skipped ($([[ -f $ROADMAP_AUTH_DB ]] && echo "SEASON_ROLE='${SEASON_ROLE:-unset}' is not 'dev'" || echo 'no such file'))"
+  fi
+  if [[ ${SEASON_ROLE:-} == dev && -f $ROADMAP_ALIASES ]]; then
+    log "  roadmap map: $ROADMAP_ALIASES ($(grep -c ':' "$ROADMAP_ALIASES" 2>/dev/null || echo '?') alias line(s))"
+  else
+    log "  roadmap map: skipped ($([[ -f $ROADMAP_ALIASES ]] && echo "SEASON_ROLE='${SEASON_ROLE:-unset}' is not 'dev'" || echo 'no such file'))"
   fi
   log "  vault:      $(find "$NWN_HOME_DIR/servervault" -name '*.bic' 2>/dev/null | wc -l) .bic characters"
   log "  configs:    home + run copies of: ${CONFIG_FILES[*]}"
@@ -137,6 +180,43 @@ if [[ ${SEASON_ROLE:-} == live ]]; then
   done
 fi
 
+# Roadmap editor accounts + audit log. Account-wide, so exactly one instance must
+# capture it — and that instance is the DEV realm, not the live one that owns
+# SHARED_DBS above. Two reasons: the editor runs from this repo, and the dev
+# realm is permanent while SEASON_ROLE=live moves to a new repo at every cutover
+# (each of which carries its own copy of this script, so a live-anchored rule
+# would have to be re-applied by hand every season and would silently lapse the
+# first time it wasn't).
+# Staged outside database/ because it is not a campaign DB and must never be
+# restored into the server's database dir.
+if [[ ${SEASON_ROLE:-} == dev && -f $ROADMAP_AUTH_DB ]]; then
+  mkdir -p "$stage/roadmap-editor"
+  if ! sqlite3 "$ROADMAP_AUTH_DB" ".backup '$stage/roadmap-editor/auth.sqlite3'" 2>/dev/null; then
+    log "warn: sqlite3 .backup failed for the roadmap editor auth DB; falling back to cp"
+    cp -p "$ROADMAP_AUTH_DB" "$stage/roadmap-editor/auth.sqlite3"
+  fi
+  chmod 600 "$stage/roadmap-editor/auth.sqlite3" 2>/dev/null || true
+fi
+
+# Roadmap player name -> CD key, the map that lets the merit dialog and the wiki
+# credit a hand-typed roadmap name to a real account. Same dev-realm rule and
+# same reasoning as the auth DB above: it lives in this repo, and this repo is
+# the permanent one.
+#
+# It is captured because it is BOTH gitignored (it holds plaintext CD keys, so
+# it must never enter version control) and NOT regenerable: every entry was a
+# human deciding who a name belongs to, one at a time, in the award dialog. Git
+# protects everything else in this repo; this file had nothing protecting it at
+# all, which is precisely the combination a backup is for.
+#
+# Staged outside database/ for the same reason as the auth DB: it is not a
+# campaign DB and must never be restored into the server's database dir.
+if [[ ${SEASON_ROLE:-} == dev && -f $ROADMAP_ALIASES ]]; then
+  mkdir -p "$stage/roadmap-editor"
+  cp -p "$ROADMAP_ALIASES" "$stage/roadmap-editor/roadmap-merit-aliases.json"
+  chmod 600 "$stage/roadmap-editor/roadmap-merit-aliases.json" 2>/dev/null || true
+fi
+
 # --- player vault -----------------------------------------------------------
 if [[ -d $NWN_HOME_DIR/servervault ]]; then
   mkdir -p "$stage/home/servervault"
@@ -152,6 +232,26 @@ for f in activity-sessions.json activity-sessions.json.bak; do
   [[ -f $NWN_RUN_DIR/$f ]] && cp -p "$NWN_RUN_DIR/$f" "$stage/run/$f"
 done
 
+# --- crash archives ---------------------------------------------------------
+# Preserve any nwserver core systemd caught, paired with the logs of the boot
+# that produced it, BEFORE the 5-day coredump vacuum takes it. Warn-and-continue
+# on purpose: a backup that aborts because a crash could not be archived is a
+# worse outcome than a missing crash archive. See bin/crash-archive for why the
+# container entrypoint's own copycrashlog() is not the thing to fix.
+if [[ -x $PROJECT_ROOT/bin/crash-archive ]]; then
+  "$PROJECT_ROOT/bin/crash-archive" --apply \
+    || echo "warn: crash-archive failed (continuing)" >&2
+fi
+# Archive the crash METADATA and logs, never core.zst. The core cannot be
+# redacted -- nwserver's argv carries -dmpassword/-adminpassword in plaintext
+# and process memory holds them too -- and this tarball goes to OneDrive. The
+# core stays local under $NWN_RUN_DIR/crashes/ for debugging.
+if [[ -d $NWN_RUN_DIR/crashes ]]; then
+  mkdir -p "$stage/run/crashes"
+  rsync -a --exclude 'core.zst' "$NWN_RUN_DIR/crashes/" "$stage/run/crashes/" \
+    || echo "warn: could not stage crash archives (continuing)" >&2
+fi
+
 # --- manifest ---------------------------------------------------------------
 {
   echo "Homer's LotR server backup"
@@ -163,6 +263,7 @@ done
   echo "season_num: ${SEASON_NUM:-unset}"
   echo "season_role: ${SEASON_ROLE:-unset}"
   echo "shared_dbs_included: $([[ ${SEASON_ROLE:-} == live ]] && echo yes || echo no)"
+  echo "roadmap_auth_included: $([[ -f $stage/roadmap-editor/auth.sqlite3 ]] && echo yes || echo no)"
   echo
   echo "sha256:"
   ( cd "$stage" && find . -type f ! -name MANIFEST.txt -print0 | sort -z \
@@ -220,8 +321,13 @@ if [[ ${BACKUP_ONEDRIVE_SYNC:-1} -eq 1 ]]; then
   fi
   if [[ -n $od ]]; then
     log "uploading via $od $ONEDRIVE_SYNC_ARGS"
+    # flock: a repack now fires its own `onedrive --sync` the moment it writes
+    # the OneDrive copy (nwn_manager/bin/repack-project.sh, repack_onedrive_upload),
+    # so this is no longer the only sync on the host. Two concurrent syncs share
+    # one ~/.config/onedrive/items.sqlite3 and corrupt it. -w 900: wait up to
+    # 15 min for a repack's upload to finish rather than skipping the backup's.
     # shellcheck disable=SC2086
-    if "$od" $ONEDRIVE_SYNC_ARGS; then
+    if flock -w 900 "$ONEDRIVE_SYNC_LOCK" "$od" $ONEDRIVE_SYNC_ARGS; then
       log "onedrive sync complete"
     else
       log "warn: onedrive sync failed (rc=$?); backup is local-only until next sync"
