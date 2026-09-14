@@ -843,3 +843,36 @@ section[id] { scroll-margin-top: 4em; }
   padding: 0.05em 0.35em;
   border-radius: 3px;
 }
+
+/* Most Equipped items table (items/most-equipped.html).
+ * The gear rows are tall — a bulleted wearer list per row — so the table needs
+ * top-aligned cells and a compact, unmarked list rather than the page default. */
+table.data td.num { text-align: right; white-space: nowrap; vertical-align: top; }
+table.data ul.worn-by {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+table.data ul.worn-by li { margin: 0 0 0.15em 0; }
+
+/* One wearer per LINE. At the site's 1100px main the wearer column got roughly
+ * a quarter of the width and wrapped every "Name [Player]: 30 Mnk" onto three
+ * or four lines, which made the rows tall and the table hard to scan. Three
+ * things together fix that: this page opts out of the 1100px cap, the greedy
+ * properties column is capped so it stops eating the row, and each wearer is
+ * nowrap so it either fits on its line or the table scrolls — never wraps. */
+main:has(> .wide-page) { max-width: 1600px; }
+.table-scroll { overflow-x: auto; }
+.most-equipped { min-width: 900px; }
+.most-equipped .props-cell {
+  /* 26em, not more: the wearer column needs ~540px for the longest
+     "Name [Player]: 40 CoT 10 RDD 9 Pal 1 Brd", and whatever this column takes
+     comes out of that. Properties wrap to more lines; wearers stay on one,
+     which is the priority — the properties are a reference dump, the wearer
+     list is what the page is for. */
+  max-width: 26em;
+  display: inline-block;
+  vertical-align: top;
+}
+.most-equipped ul.worn-by li { white-space: nowrap; }
+.most-equipped td { vertical-align: top; }
